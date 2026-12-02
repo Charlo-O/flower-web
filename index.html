@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prosaic Intelligence — 算法植物志视觉生成器</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <span class="brand-title">Prosaic Intelligence</span>
+      <span class="brand-sub">ALGORITHMIC BOTANICA STUDIO // 17 SHADERS</span>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="mode-switch">
+        <button id="modeChoreoBtn" class="mode-btn active">⚡ 原版卡点编舞 (50步正反循环)</button>
+        <button id="modeSingleBtn" class="mode-btn">🎯 单滤镜锁定精调</button>
+      </div>
+      <button id="audioToggleBtn" class="btn">🔇 原声卡点: 关闭</button>
+      <button id="exportPngBtn" class="btn">📷 导出高清帧</button>
+      <button id="recordVideoBtn" class="btn btn-primary btn-record">⏺ 录制导出 11s 视频</button>
+    </div>
+  </header>
+
+  <!-- Main Studio Workspace -->
+  <main class="workspace">
+    <!-- Left / Center Stage + Timeline -->
+    <section class="stage-column">
+      <div class="canvas-viewport">
+        <div class="canvas-frame">
+          <canvas id="stageCanvas" width="1280" height="900"></canvas>
+          <div id="hudBadge" class="hud-badge">STEP 01/50 · 0.00s · 01 / 像素张量矩阵</div>
+        </div>
+      </div>
+
+      <!-- 50-Step Choreography Timeline Scrubber -->
+      <div class="timeline-bar">
+        <div class="timeline-controls">
+          <div class="transport-group">
+            <button id="prevStepBtn" class="btn">◀ 上一帧</button>
+            <button id="playPauseBtn" class="btn btn-primary">⏸ 暂停</button>
+            <button id="nextStepBtn" class="btn">下一帧 ▶</button>
+            <span id="timeReadout" class="time-readout">0.00s / 10.98s (Step 1/50)</span>
+          </div>
+          <div class="transport-group" style="width: 220px;">
+            <span style="font-size: 11px; color: var(--text-muted); white-space: nowrap;">切帧速率</span>
+            <input id="speedSlider" type="range" min="80" max="420" step="10" value="220" />
+            <span id="speedVal" class="control-val" style="font-size: 11px;">220ms</span>
+          </div>
+        </div>
+        <div id="stepTrack" class="step-track"></div>
+      </div>
+    </section>
+
+    <!-- Right Inspector Sidebar -->
+    <aside class="inspector">
+      <!-- 1. Botanical Assets -->
+      <div class="section-card">
+        <div class="section-header">
+          <span>01 · 花卉素材槽 (点击切换 / 替换图片)</span>
+        </div>
+        <div class="asset-slots">
+          <div id="assetCard0" class="asset-card active">
+            <img id="thumbSlot0" class="asset-thumb" alt="Flower 1" />
+            <span class="asset-label">花卉 #1 · 侧姿百合</span>
+            <button id="uploadBtn0" class="btn" style="width:100%; justify-content:center; padding:4px 8px; font-size:11px;">上传替换 #1</button>
+            <input id="fileInput0" type="file" accept="image/*" style="display:none;" />
+          </div>
+          <div id="assetCard1" class="asset-card">
+            <img id="thumbSlot1" class="asset-thumb" alt="Flower 2" />
+            <span class="asset-label">花卉 #2 · 盛放百合</span>
+            <button id="uploadBtn1" class="btn" style="width:100%; justify-content:center; padding:4px 8px; font-size:11px;">上传替换 #2</button>
+            <input id="fileInput1" type="file" accept="image/*" style="display:none;" />
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Typography & Difference Blend -->
+      <div class="section-card">
+        <div class="section-header">
+          <span>02 · 衬线排版与差值反相 (Difference XOR)</span>
+        </div>
+        <div class="control-row">
+          <input id="titleTextInput" class="text-input" type="text" value="Prosaic Intelligence" placeholder="输入居中标题文字..." />
+        </div>
+        <div class="control-row">
+          <div class="control-label">
+            <span>字号大小 (Font Size)</span>
+            <span id="fontSizeVal" class="control-val">78px</span>
+          </div>
+          <input id="fontSizeSlider" type="range" min="36" max="130" value="78" />
+        </div>
+        <label class="checkbox-row">
+          <span>差值反相叠印 (深底白字 / 浅底蓝字)</span>
+          <input id="invertTextCheck" type="checkbox" checked />
+        </label>
+      </div>
+
+      <!-- 3. 17 Algorithmic Filters -->
+      <div class="section-card">
+        <div class="section-header">
+          <span>03 · 17 种算法滤镜库 (点击单选精调)</span>
+        </div>
+        <div id="filterGrid" class="filter-grid"></div>
+      </div>
+
+      <!-- 4. Algorithm Parameters & Color Palette -->
+      <div class="section-card">
+        <div class="section-header">
+          <span>04 · 算法参数与版画配色</span>
+        </div>
+        <div id="paletteGrid" class="palette-grid"></div>
+
+        <div style="display:flex; gap:10px; margin-top:4px;">
+          <label style="flex:1; font-size:11px; color:var(--text-muted); display:flex; align-items:center; justify-content:space-between;">
+            <span>油墨色</span>
+            <input id="inkColorInput" type="color" value="#0C37AA" style="border:none; background:none; width:28px; height:22px; cursor:pointer;" />
+          </label>
+          <label style="flex:1; font-size:11px; color:var(--text-muted); display:flex; align-items:center; justify-content:space-between;">
+            <span>纸张色</span>
+            <input id="paperColorInput" type="color" value="#EFEFEA" style="border:none; background:none; width:28px; height:22px; cursor:pointer;" />
+          </label>
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>网格 / 网点粒度 (Cell Size)</span>
+            <span id="cellSizeVal" class="control-val">18px</span>
+          </div>
+          <input id="cellSizeSlider" type="range" min="8" max="36" value="18" />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>墨色对比度 (Ink Contrast)</span>
+            <span id="contrastVal" class="control-val">108%</span>
+          </div>
+          <input id="contrastSlider" type="range" min="0.6" max="1.6" step="0.02" value="1.08" />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>纸张胶片颗粒 (Paper Grain)</span>
+            <span id="grainVal" class="control-val">3.5%</span>
+          </div>
+          <input id="grainSlider" type="range" min="0" max="0.12" step="0.005" value="0.035" />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>故障拉伸采样线 (Slit-Scan Offset)</span>
+            <span id="stretchVal" class="control-val">43%</span>
+          </div>
+          <input id="stretchSlider" type="range" min="0.2" max="0.75" step="0.01" value="0.43" />
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="assets/presets.js"></script>
+  <script src="engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

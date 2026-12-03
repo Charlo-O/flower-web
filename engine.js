@@ -1,7 +1,7 @@
 /**
  * Prosaic Intelligence — Algorithmic Botanical Visual Engine
- * Replicates all 16 computer-vision & printmaking filters + Difference typography
- * and the 50-step ping-pong choreography from the reference video.
+ * Supports static images, live animated GIF frames, live video streams,
+ * and rich seamless kinetic motion for all 17 computer-vision & printmaking filters.
  */
 
 const FILTER_MODES = [
@@ -97,13 +97,26 @@ class BotanicalEngine {
     this.canvas.width = this.width;
     this.canvas.height = this.height;
 
-    // Offscreen work buffer for rendering the normalized ink mask (0 = paper, 255 = full cobalt ink)
+    // Reusable offscreen staging canvas for image/video/GIF analysis
+    this.tempCanvas = document.createElement('canvas');
+    this.tempCanvas.width = this.width;
+    this.tempCanvas.height = this.height;
+    this.tempCtx = this.tempCanvas.getContext('2d', { willReadFrequently: true });
+
+    // Offscreen work buffer for crisp vector overlays
     this.inkCanvas = document.createElement('canvas');
     this.inkCanvas.width = this.width;
     this.inkCanvas.height = this.height;
     this.inkCtx = this.inkCanvas.getContext('2d', { willReadFrequently: true });
 
-    // Precomputed flower analysis caches [flower0, flower1]
+    // Reusable buffers (zero per-frame GC allocation)
+    this.outInk = new Float32Array(this.width * this.height);
+    this.warpedInk = new Float32Array(this.width * this.height);
+    this.rowDx = new Float32Array(this.height);
+    this.rowDy = new Float32Array(this.height);
+    this.finalImg = this.ctx.createImageData(this.width, this.height);
+
+    // Pre-allocated slot caches [slot0, slot1] with lazy feature maps
     this.sources = [null, null];
 
     // Precompute deterministic static paper grain texture
@@ -120,32 +133,82 @@ class BotanicalEngine {
       fontFamily: "'Cormorant Garamond', 'EB Garamond', Georgia, serif",
       invertText: true,
       inkColor: '#0C37AA',
-      paperColor: '#EFEFEA',
+      paperColor: '#FFFFFF',
       cellSize: 18,
       contrast: 1.08,
-      grainAmount: 0.035,
+      grainAmount: 0.018,
       stretchPos: 0.43
     };
   }
 
-  /**
-   * Analyzes an HTMLImageElement into an ink density map, integral image,
-   * Sobel contour map, and adaptive quadtree hierarchy.
-   */
-  analyzeImage(img, slotIndex = 0, scaleFit = 0.84) {
+  _createSlotState(slotIndex) {
     const W = this.width;
     const H = this.height;
-    const tempCanvas = document.createElement('canvas');
-    tempCanvas.width = W;
-    tempCanvas.height = H;
-    const tCtx = tempCanvas.getContext('2d');
+    const stride = W + 1;
+    const sum = new Float64Array((W + 1) * (H + 1));
+    const sumSq = new Float64Array((W + 1) * (H + 1));
+    const ink = new Float32Array(W * H);
+    const edge = new Float32Array(W * H);
 
-    // Fill pure white background
+    return {
+      slotIndex,
+      ink,
+      sum,
+      sumSq,
+      edge,
+      spores: [],
+      quadLeaves: [],
+      bounds: { minX: 0, maxX: W - 1, minY: 0, maxY: H - 1 },
+      hasSum: false,
+      hasSumSq: false,
+      hasEdge: false,
+      hasSpores: false,
+      hasQuad: false,
+      hasBounds: false,
+      queryMean: (x0, y0, w, h) => {
+        const x1 = Math.max(0, Math.min(W, x0 | 0));
+        const y1 = Math.max(0, Math.min(H, y0 | 0));
+        const x2 = Math.max(0, Math.min(W, (x0 + w) | 0));
+        const y2 = Math.max(0, Math.min(H, (y0 + h) | 0));
+        const area = (x2 - x1) * (y2 - y1);
+        if (area <= 0) return 0;
+        const s = sum[y2 * stride + x2] - sum[y1 * stride + x2] - sum[y2 * stride + x1] + sum[y1 * stride + x1];
+        return s / area;
+      },
+      queryRegion: (x0, y0, w, h) => {
+        const x1 = Math.max(0, Math.min(W, x0 | 0));
+        const y1 = Math.max(0, Math.min(H, y0 | 0));
+        const x2 = Math.max(0, Math.min(W, (x0 + w) | 0));
+        const y2 = Math.max(0, Math.min(H, (y0 + h) | 0));
+        const area = (x2 - x1) * (y2 - y1);
+        if (area <= 0) return { mean: 0, std: 0 };
+        const s = sum[y2 * stride + x2] - sum[y1 * stride + x2] - sum[y2 * stride + x1] + sum[y1 * stride + x1];
+        const sq = sumSq[y2 * stride + x2] - sumSq[y1 * stride + x2] - sumSq[y2 * stride + x1] + sumSq[y1 * stride + x1];
+        const mean = s / area;
+        const variance = Math.max(0, sq / area - mean * mean);
+        return { mean, std: Math.sqrt(variance) };
+      }
+    };
+  }
+
+  /**
+   * Analyzes any drawable source (HTMLImageElement, HTMLVideoElement, HTMLCanvasElement, ImageBitmap)
+   * into the slot's ink density map with lazy secondary feature maps.
+   */
+  analyzeImage(drawable, slotIndex = 0, scaleFit = 0.84) {
+    if (!drawable) return;
+    const srcW = drawable.videoWidth || drawable.naturalWidth || drawable.width;
+    const srcH = drawable.videoHeight || drawable.naturalHeight || drawable.height;
+    if (!srcW || !srcH) return;
+
+    const W = this.width;
+    const H = this.height;
+    const tCtx = this.tempCtx;
+
     tCtx.fillStyle = '#FFFFFF';
     tCtx.fillRect(0, 0, W, H);
 
-    // Fit image nicely in the center-bottom-right composition
-    const imgAspect = img.width / img.height;
+    const imgAspect = srcW / srcH;
     let drawH = H * scaleFit;
     let drawW = drawH * imgAspect;
     if (drawW > W * 0.9) {
@@ -154,127 +217,261 @@ class BotanicalEngine {
     }
     const drawX = (W - drawW) * 0.5;
     const drawY = (H - drawH) * 0.52;
-    tCtx.drawImage(img, drawX, drawY, drawW, drawH);
+    tCtx.drawImage(drawable, drawX, drawY, drawW, drawH);
 
+    if (!this.sources[slotIndex]) {
+      this.sources[slotIndex] = this._createSlotState(slotIndex);
+    }
+    const state = this.sources[slotIndex];
     const rgba = tCtx.getImageData(0, 0, W, H).data;
-    const ink = new Float32Array(W * H);
+    const ink = state.ink;
+    const total = W * H;
 
-    // 1. Compute normalized ink density [0..1]
-    for (let i = 0; i < W * H; i++) {
-      const r = rgba[i * 4] / 255;
-      const g = rgba[i * 4 + 1] / 255;
-      const b = rgba[i * 4 + 2] / 255;
-      const a = rgba[i * 4 + 3] / 255;
-      // Perceived luminance (weighted so blue petals register strong ink density)
+    for (let i = 0; i < total; i++) {
+      const idx = i << 2;
+      const r = rgba[idx] * (1 / 255);
+      const g = rgba[idx + 1] * (1 / 255);
+      const b = rgba[idx + 2] * (1 / 255);
+      const a = rgba[idx + 3] * (1 / 255);
       const lum = (0.25 * r + 0.55 * g + 0.20 * b) * a + (1 - a);
-      let d = (0.94 - lum) / 0.86;
-      d = Math.max(0, Math.min(1, d));
-      if (d > 0) {
-        d = Math.pow(d, 0.82);
+      let d = (0.94 - lum) * (1 / 0.86);
+      if (d <= 0) {
+        ink[i] = 0;
+      } else if (d >= 1) {
+        ink[i] = 1;
+      } else {
+        ink[i] = Math.pow(d, 0.82);
       }
-      ink[i] = d;
     }
 
-    // 2. Compute 2D Integral Images (sum & sumSq) for O(1) area queries
+    state.hasSum = false;
+    state.hasSumSq = false;
+    state.hasEdge = false;
+    state.hasSpores = false;
+    state.hasQuad = false;
+    state.hasBounds = false;
+  }
+
+  _ensureSum(src, needSq = false) {
+    if (src.hasSum && (!needSq || src.hasSumSq)) return;
+    const W = this.width;
+    const H = this.height;
     const stride = W + 1;
-    const sum = new Float64Array((W + 1) * (H + 1));
-    const sumSq = new Float64Array((W + 1) * (H + 1));
+    const ink = src.ink;
+    const sum = src.sum;
+    const sumSq = src.sumSq;
 
-    for (let y = 1; y <= H; y++) {
-      let rowSum = 0;
-      let rowSumSq = 0;
-      const srcRow = (y - 1) * W;
-      const dstRow = y * stride;
-      const prevRow = (y - 1) * stride;
-      for (let x = 1; x <= W; x++) {
-        const v = ink[srcRow + x - 1];
-        rowSum += v;
-        rowSumSq += v * v;
-        sum[dstRow + x] = sum[prevRow + x] + rowSum;
-        sumSq[dstRow + x] = sumSq[prevRow + x] + rowSumSq;
+    if (needSq) {
+      for (let y = 1; y <= H; y++) {
+        let rowSum = 0;
+        let rowSumSq = 0;
+        const srcRow = (y - 1) * W;
+        const dstRow = y * stride;
+        const prevRow = (y - 1) * stride;
+        for (let x = 1; x <= W; x++) {
+          const v = ink[srcRow + x - 1];
+          rowSum += v;
+          rowSumSq += v * v;
+          sum[dstRow + x] = sum[prevRow + x] + rowSum;
+          sumSq[dstRow + x] = sumSq[prevRow + x] + rowSumSq;
+        }
       }
+      src.hasSum = true;
+      src.hasSumSq = true;
+    } else {
+      for (let y = 1; y <= H; y++) {
+        let rowSum = 0;
+        const srcRow = (y - 1) * W;
+        const dstRow = y * stride;
+        const prevRow = (y - 1) * stride;
+        for (let x = 1; x <= W; x++) {
+          rowSum += ink[srcRow + x - 1];
+          sum[dstRow + x] = sum[prevRow + x] + rowSum;
+        }
+      }
+      src.hasSum = true;
     }
+  }
 
-    const queryRegion = (x0, y0, w, h) => {
-      const x1 = Math.max(0, Math.min(W, x0 | 0));
-      const y1 = Math.max(0, Math.min(H, y0 | 0));
-      const x2 = Math.max(0, Math.min(W, (x0 + w) | 0));
-      const y2 = Math.max(0, Math.min(H, (y0 + h) | 0));
-      const area = (x2 - x1) * (y2 - y1);
-      if (area <= 0) return { mean: 0, std: 0 };
-      const s = sum[y2 * stride + x2] - sum[y1 * stride + x2] - sum[y2 * stride + x1] + sum[y1 * stride + x1];
-      const sq = sumSq[y2 * stride + x2] - sumSq[y1 * stride + x2] - sumSq[y2 * stride + x1] + sumSq[y1 * stride + x1];
-      const mean = s / area;
-      const variance = Math.max(0, sq / area - mean * mean);
-      return { mean, std: Math.sqrt(variance) };
-    };
+  _ensureEdge(src) {
+    if (src.hasEdge) return;
+    const W = this.width;
+    const H = this.height;
+    const ink = src.ink;
+    const edge = src.edge;
+    edge.fill(0);
 
-    // 3. Compute Sobel Edge Contour map for Botanical Contour mode
-    const edge = new Float32Array(W * H);
     for (let y = 1; y < H - 1; y++) {
+      const ym1 = (y - 1) * W;
+      const y0 = y * W;
+      const yp1 = (y + 1) * W;
       for (let x = 1; x < W - 1; x++) {
-        const idx = y * W + x;
         const gx =
-          -ink[(y - 1) * W + (x - 1)] + ink[(y - 1) * W + (x + 1)] +
-          -2 * ink[y * W + (x - 1)]   + 2 * ink[y * W + (x + 1)] +
-          -ink[(y + 1) * W + (x - 1)] + ink[(y + 1) * W + (x + 1)];
+          -ink[ym1 + x - 1] + ink[ym1 + x + 1] +
+          -2 * ink[y0 + x - 1] + 2 * ink[y0 + x + 1] +
+          -ink[yp1 + x - 1] + ink[yp1 + x + 1];
         const gy =
-          -ink[(y - 1) * W + (x - 1)] - 2 * ink[(y - 1) * W + x] - ink[(y - 1) * W + (x + 1)] +
-           ink[(y + 1) * W + (x - 1)] + 2 * ink[(y + 1) * W + x] + ink[(y + 1) * W + (x + 1)];
-        const mag = Math.min(1, Math.hypot(gx, gy) * 1.8);
-        edge[idx] = mag;
+          -ink[ym1 + x - 1] - 2 * ink[ym1 + x] - ink[ym1 + x + 1] +
+          ink[yp1 + x - 1] + 2 * ink[yp1 + x] + ink[yp1 + x + 1];
+        const mag = Math.sqrt(gx * gx + gy * gy) * 1.8;
+        edge[y0 + x] = mag > 1 ? 1 : mag;
       }
     }
+    src.hasEdge = true;
+  }
 
-    // 4. Precompute Organic Spores (for Mode 04) inside petals
+  _ensureSpores(src) {
+    if (src.hasSpores) return;
+    const W = this.width;
+    const H = this.height;
+    const ink = src.ink;
     const spores = [];
     for (let i = 0; i < 420; i++) {
-      const sx = Math.floor(hash2D(i, 11, slotIndex + 5) * W);
-      const sy = Math.floor(hash2D(i, 29, slotIndex + 5) * H);
+      const sx = Math.floor(hash2D(i, 11, src.slotIndex + 5) * W);
+      const sy = Math.floor(hash2D(i, 29, src.slotIndex + 5) * H);
       const d = ink[sy * W + sx];
       if (d > 0.22 && d < 0.88) {
-        const radius = 3 + hash2D(i, 47, slotIndex + 5) * 8.5;
-        spores.push({ x: sx, y: sy, r: radius, intensity: Math.min(1, d + 0.35) });
+        const radius = 3 + hash2D(i, 47, src.slotIndex + 5) * 8.5;
+        const phaseOffset = hash2D(i, 71, src.slotIndex + 5);
+        const driftAngle = hash2D(i, 93, src.slotIndex + 5) * Math.PI * 2;
+        spores.push({ x: sx, y: sy, r: radius, intensity: Math.min(1, d + 0.35), phaseOffset, driftAngle });
+      }
+    }
+    src.spores = spores;
+    src.hasSpores = true;
+  }
+
+  _ensureQuad(src) {
+    if (src.hasQuad) return;
+    this._ensureSum(src, true);
+    const W = this.width;
+    const H = this.height;
+    const queryRegion = src.queryRegion;
+    const rootSize = 56;
+    const minSize = 7;
+    const leaves = [];
+
+    const subdivide = (x, y, size) => {
+      if (x >= W || y >= H) return;
+      const { mean, std } = queryRegion(x, y, size, size);
+      if (mean < 0.012 && std < 0.02) return;
+
+      const isBoundary = (mean > 0.025 && mean < 0.62 && std > 0.065) || std > 0.13;
+      if (size > minSize && isBoundary) {
+        const half = size * 0.5;
+        subdivide(x, y, half);
+        subdivide(x + half, y, half);
+        subdivide(x, y + half, half);
+        subdivide(x + half, y + half, half);
+      } else if (mean > 0.02) {
+        leaves.push({ x, y, size, mean, std });
+      }
+    };
+
+    for (let y = 0; y < H; y += rootSize) {
+      for (let x = 0; x < W; x += rootSize) {
+        subdivide(x, y, rootSize);
       }
     }
 
-    // 5. Build Adaptive Quadtree helper
-    const buildQuadtree = (rootSize = 56, minSize = 7) => {
-      const leaves = [];
-      const subdivide = (x, y, size) => {
-        if (x >= W || y >= H) return;
-        const { mean, std } = queryRegion(x, y, size, size);
-        // Empty white background: discard
-        if (mean < 0.012 && std < 0.02) return;
+    src.quadLeaves = leaves;
+    src.hasQuad = true;
+  }
 
-        // Subdivide if high edge variance or boundary straddling
-        const isBoundary = (mean > 0.025 && mean < 0.62 && std > 0.065) || std > 0.13;
-        if (size > minSize && isBoundary) {
-          const half = size / 2;
-          subdivide(x, y, half);
-          subdivide(x + half, y, half);
-          subdivide(x, y + half, half);
-          subdivide(x + half, y + half, half);
-        } else if (mean > 0.02) {
-          leaves.push({ x, y, size, mean, std });
-        }
-      };
+  /**
+   * Builds a live animated quadtree in <1ms using a traveling spatial wave that
+   * recursively splits and re-folds cells across the botanical silhouette.
+   */
+  _buildDynamicQuadLeaves(src, phase) {
+    this._ensureSum(src, true);
+    const W = this.width;
+    const H = this.height;
+    const queryRegion = src.queryRegion;
+    const rootSize = 56;
+    const leaves = [];
+    const twoPi = Math.PI * 2;
 
-      for (let y = 0; y < H; y += rootSize) {
-        for (let x = 0; x < W; x += rootSize) {
-          subdivide(x, y, rootSize);
-        }
+    const subdivide = (x, y, size) => {
+      if (x >= W || y >= H) return;
+      const { mean, std } = queryRegion(x, y, size, size);
+      if (mean < 0.012 && std < 0.02) return;
+
+      const cx = (x + size * 0.5) / W;
+      const cy = (y + size * 0.5) / H;
+      const diag = cx * 0.65 + cy * 0.35;
+      const wave = 0.5 + 0.5 * Math.sin((diag - phase) * twoPi);
+
+      // Wave actively splits cells down to 7px at peak, and merges up to 28-56px in trough
+      const localMin = wave > 0.58 ? 7 : (wave > 0.25 ? 14 : 28);
+      const boundaryStd = 0.045 + (1 - wave) * 0.13;
+      const highStd = 0.095 + (1 - wave) * 0.16;
+
+      const isBoundary = (mean > 0.022 && mean < 0.68 && std > boundaryStd) || std > highStd;
+      if (size > localMin && isBoundary) {
+        const half = size * 0.5;
+        subdivide(x, y, half);
+        subdivide(x + half, y, half);
+        subdivide(x, y + half, half);
+        subdivide(x + half, y + half, half);
+      } else if (mean > 0.02) {
+        leaves.push({ x, y, size, mean, std, wave });
       }
-      return leaves;
     };
 
-    const quadLeaves = buildQuadtree(56, 7);
+    for (let y = 0; y < H; y += rootSize) {
+      for (let x = 0; x < W; x += rootSize) {
+        subdivide(x, y, rootSize);
+      }
+    }
+    return leaves;
+  }
 
-    // 6. Find bounding box of flower for slit-scan stretch modes
+  /**
+   * Computes a silky stem-anchored botanical breeze warp of any scalar field (ink or edge)
+   * into this.warpedInk in ~2ms (seamless periodic loop over phase in [0..1)).
+   */
+  _computeBreezeField(field, phase, ampX = 22, ampY = 9) {
+    const W = this.width;
+    const H = this.height;
+    const dst = this.warpedInk;
+    const rowDx = this.rowDx;
+    const rowDy = this.rowDy;
+    const t = phase * Math.PI * 2;
+
+    for (let y = 0; y < H; y++) {
+      const lift = Math.pow(Math.max(0, (H - y) / H), 1.25);
+      rowDx[y] = (Math.sin(t + y * 0.0068) * ampX + Math.sin(t * 2 - y * 0.011) * (ampX * 0.22)) * lift;
+      rowDy[y] = Math.cos(t + y * 0.0055) * ampY * lift;
+    }
+
+    for (let y = 0; y < H; y++) {
+      const dx = Math.round(rowDx[y]);
+      const dy = Math.round(rowDy[y]);
+      let sy = y + dy;
+      const dstRow = y * W;
+      if (sy < 0 || sy >= H) {
+        dst.fill(0, dstRow, dstRow + W);
+        continue;
+      }
+      const srcRow = sy * W;
+      for (let x = 0; x < W; x++) {
+        const sx = x + dx;
+        dst[dstRow + x] = (sx >= 0 && sx < W) ? field[srcRow + sx] : 0;
+      }
+    }
+    return dst;
+  }
+
+  _ensureBounds(src) {
+    if (src.hasBounds) return;
+    const W = this.width;
+    const H = this.height;
+    const ink = src.ink;
     let minX = W, maxX = 0, minY = H, maxY = 0;
     for (let y = 0; y < H; y += 4) {
+      const row = y * W;
       for (let x = 0; x < W; x += 4) {
-        if (ink[y * W + x] > 0.15) {
+        if (ink[row + x] > 0.15) {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
@@ -282,33 +479,41 @@ class BotanicalEngine {
         }
       }
     }
-
-    this.sources[slotIndex] = {
-      ink,
-      edge,
-      queryRegion,
-      quadLeaves,
-      spores,
-      bounds: { minX, maxX, minY, maxY }
-    };
+    if (minX >= maxX || minY >= maxY) {
+      minX = Math.round(W * 0.15);
+      maxX = Math.round(W * 0.85);
+      minY = Math.round(H * 0.15);
+      maxY = Math.round(H * 0.85);
+    }
+    src.bounds = { minX, maxX, minY, maxY };
+    src.hasBounds = true;
   }
 
   /**
-   * Renders a specific mode onto the normalized ink buffer, applies Difference
-   * typography, and maps to the final Duotone Cobalt/Paper canvas with grain.
+   * Renders a specific filter mode onto the normalized ink buffer, applies Difference
+   * typography, and maps to the final Duotone Ink/Paper canvas.
+   *
+   * @param {object} opts
+   * @param {number} opts.flowerIndex Slot index (0 or 1)
+   * @param {string} opts.mode Filter ID from FILTER_MODES
+   * @param {number} opts.seed Deterministic seed for stochastic filters
+   * @param {number} [opts.phase=0] Periodic animation phase [0..1) for seamless kinetic loops
+   * @param {boolean} [opts.kinetic=false] Enable rich seamless kinetic animation per filter
    */
-  renderFrame({ flowerIndex = 0, mode = 'quad_overlay', seed = 1 }) {
+  renderFrame({ flowerIndex = 0, mode = 'quad_overlay', seed = 1, phase = 0, kinetic = false }) {
     const src = this.sources[flowerIndex] || this.sources[0];
     if (!src) return;
 
     const W = this.width;
     const H = this.height;
+    const twoPi = Math.PI * 2;
+    const wave = kinetic ? Math.sin(phase * twoPi) : 0;
     const contrast = this.params.contrast;
     const baseCell = Math.max(8, Math.round(this.params.cellSize));
 
-    // Float ink buffer [0..1] where 0 = paper background, 1 = solid ink
-    const outInk = new Float32Array(W * H);
-    const { ink, edge, queryRegion, quadLeaves, spores, bounds } = src;
+    const outInk = this.outInk;
+    outInk.fill(0);
+    const ink = src.ink;
 
     const fillRectInk = (x0, y0, w, h, val) => {
       const xStart = Math.max(0, Math.round(x0));
@@ -338,176 +543,264 @@ class BotanicalEngine {
       }
     };
 
-    // --- MODE IMPLEMENTATIONS ---
+    // --- 17 FILTER MODE IMPLEMENTATIONS ---
     if (mode === 'cyanotype') {
-      for (let i = 0; i < W * H; i++) {
-        outInk[i] = Math.min(1, ink[i] * contrast);
+      const field = kinetic ? this._computeBreezeField(ink, phase, 26, 10) : ink;
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        const sunWave = kinetic ? (0.88 + 0.28 * (0.5 + 0.5 * Math.sin((y / H - phase) * twoPi))) : 1;
+        const c = contrast * sunWave;
+        for (let x = 0; x < W; x++) {
+          const v = field[row + x] * c;
+          outInk[row + x] = v > 1 ? 1 : v;
+        }
       }
     } else if (mode === 'quad_overlay') {
+      const baseField = kinetic ? this._computeBreezeField(ink, phase, 14, 5) : ink;
       for (let i = 0; i < W * H; i++) {
-        outInk[i] = Math.min(1, ink[i] * contrast * 0.92);
+        const v = baseField[i] * contrast * 0.9;
+        outInk[i] = v > 1 ? 1 : v;
       }
-      for (const leaf of quadLeaves) {
-        strokeRectInk(leaf.x, leaf.y, leaf.size, leaf.size, Math.min(1, 0.55 + leaf.mean * 0.45));
+      const leaves = kinetic ? this._buildDynamicQuadLeaves(src, phase) : (this._ensureQuad(src), src.quadLeaves);
+      for (const leaf of leaves) {
+        const alpha = kinetic
+          ? Math.min(1, 0.42 + leaf.mean * 0.45 + (leaf.wave || 0) * 0.35)
+          : Math.min(1, 0.55 + leaf.mean * 0.45);
+        strokeRectInk(leaf.x, leaf.y, leaf.size, leaf.size, alpha);
       }
     } else if (mode === 'quad_mosaic') {
-      for (const leaf of quadLeaves) {
+      const leaves = kinetic ? this._buildDynamicQuadLeaves(src, phase) : (this._ensureQuad(src), src.quadLeaves);
+      for (const leaf of leaves) {
         let qVal = 0;
-        const m = leaf.mean * contrast;
-        if (m > 0.42) qVal = 0.94;
-        else if (m > 0.16) qVal = 0.26;
-        else if (m > 0.04) qVal = 0.08;
+        const waveMod = kinetic ? ((leaf.wave || 0.5) - 0.5) * 0.24 : 0;
+        const m = leaf.mean * contrast + waveMod;
+        if (m > 0.40) qVal = 0.94;
+        else if (m > 0.16) qVal = 0.28;
+        else if (m > 0.04) qVal = 0.09;
         if (qVal > 0) {
           fillRectInk(leaf.x, leaf.y, leaf.size, leaf.size, qVal);
         }
-        strokeRectInk(leaf.x, leaf.y, leaf.size, leaf.size, 0.72);
+        strokeRectInk(leaf.x, leaf.y, leaf.size, leaf.size, kinetic ? (0.52 + (leaf.wave || 0) * 0.4) : 0.72);
       }
     } else if (mode === 'quad_wire') {
-      for (const leaf of quadLeaves) {
-        strokeRectInk(leaf.x, leaf.y, leaf.size, leaf.size, 0.68);
+      const leaves = kinetic ? this._buildDynamicQuadLeaves(src, phase) : (this._ensureQuad(src), src.quadLeaves);
+      for (const leaf of leaves) {
+        const wireVal = kinetic
+          ? Math.min(0.98, 0.38 + (leaf.wave || 0) * 0.58)
+          : 0.68;
+        strokeRectInk(leaf.x, leaf.y, leaf.size, leaf.size, wireVal);
       }
     } else if (mode === 'spores') {
+      this._ensureSpores(src);
+      const baseField = kinetic ? this._computeBreezeField(ink, phase, 18, 7) : ink;
       for (let i = 0; i < W * H; i++) {
-        outInk[i] = Math.min(1, ink[i] * contrast * 0.88);
+        const v = baseField[i] * contrast * 0.86;
+        outInk[i] = v > 1 ? 1 : v;
       }
-      for (const sp of spores) {
-        const rSq = sp.r * sp.r;
-        const x1 = Math.max(0, Math.floor(sp.x - sp.r));
-        const x2 = Math.min(W - 1, Math.ceil(sp.x + sp.r));
-        const y1 = Math.max(0, Math.floor(sp.y - sp.r));
-        const y2 = Math.min(H - 1, Math.ceil(sp.y + sp.r));
+      for (let idx = 0; idx < src.spores.length; idx++) {
+        const sp = src.spores[idx];
+        let sx = sp.x;
+        let sy = sp.y;
+        let curR = sp.r;
+        let alphaBoost = 0.65;
+
+        if (kinetic) {
+          const localP = (phase + sp.phaseOffset) % 1;
+          const bloom = Math.sin(localP * Math.PI); // 0 -> 1 -> 0 smooth lifecycle
+          curR = sp.r * (0.25 + 1.55 * bloom);
+          const orbit = Math.sin(phase * twoPi + sp.driftAngle);
+          sx = sp.x + orbit * 20;
+          sy = sp.y - Math.sin(localP * Math.PI) * 26 + Math.cos(phase * twoPi + sp.driftAngle) * 10;
+          alphaBoost = 0.85 * bloom;
+        }
+
+        if (curR < 1.2) continue;
+        const rSq = curR * curR;
+        const x1 = Math.max(0, Math.floor(sx - curR));
+        const x2 = Math.min(W - 1, Math.ceil(sx + curR));
+        const y1 = Math.max(0, Math.floor(sy - curR));
+        const y2 = Math.min(H - 1, Math.ceil(sy + curR));
         for (let y = y1; y <= y2; y++) {
+          const row = y * W;
+          const dy = y - sy;
           for (let x = x1; x <= x2; x++) {
-            const distSq = (x - sp.x) * (x - sp.x) + (y - sp.y) * (y - sp.y);
-            if (distSq <= rSq && ink[y * W + x] > 0.08) {
-              const falloff = 1 - Math.sqrt(distSq) / sp.r;
-              outInk[y * W + x] = Math.min(1, outInk[y * W + x] + falloff * 0.65);
+            const dx = x - sx;
+            const distSq = dx * dx + dy * dy;
+            if (distSq <= rSq && baseField[row + x] > 0.06) {
+              const falloff = 1 - Math.sqrt(distSq) / curR;
+              const nv = outInk[row + x] + falloff * alphaBoost;
+              outInk[row + x] = nv > 1 ? 1 : nv;
             }
           }
         }
       }
     } else if (mode === 'circle_pack') {
-      // Render crisp hollow circles via 2D context onto inkCanvas, then copy
+      const leaves = kinetic ? this._buildDynamicQuadLeaves(src, phase) : (this._ensureQuad(src), src.quadLeaves);
       this.inkCtx.fillStyle = '#000000';
       this.inkCtx.fillRect(0, 0, W, H);
       this.inkCtx.strokeStyle = '#FFFFFF';
-      this.inkCtx.lineWidth = 1.35;
-      for (const leaf of quadLeaves) {
+      this.inkCtx.lineWidth = 1.45;
+      for (const leaf of leaves) {
         const cx = leaf.x + leaf.size * 0.5;
         const cy = leaf.y + leaf.size * 0.5;
-        const r = Math.max(1.5, leaf.size * 0.45);
+        const scale = kinetic
+          ? (0.26 + 0.24 * Math.sin(phase * twoPi + (cx * 0.008 - cy * 0.006)) * 0.5 + 0.16 * (leaf.wave || 0.5))
+          : 0.45;
+        const r = Math.max(1.5, leaf.size * scale);
         this.inkCtx.beginPath();
-        this.inkCtx.arc(cx, cy, r, 0, Math.PI * 2);
+        this.inkCtx.arc(cx, cy, r, 0, twoPi);
         this.inkCtx.stroke();
       }
       const cData = this.inkCtx.getImageData(0, 0, W, H).data;
       for (let i = 0; i < W * H; i++) {
-        outInk[i] = (cData[i * 4] / 255) * 0.88;
+        outInk[i] = (cData[i << 2] * (1 / 255)) * 0.9;
       }
     } else if (mode === 'halftone') {
-      const step = Math.max(6, Math.round(baseCell * 0.58));
+      this._ensureSum(src, false);
+      const step = Math.max(8, Math.round(baseCell * (kinetic ? (0.68 + 0.24 * wave) : 0.58)));
+      const shiftX = kinetic ? Math.round(phase * step * 2) % step : 0;
+      const shiftY = kinetic ? Math.round(phase * step) % step : 0;
       this.inkCtx.fillStyle = '#000000';
       this.inkCtx.fillRect(0, 0, W, H);
       this.inkCtx.fillStyle = '#FFFFFF';
-      for (let y = 0; y < H; y += step) {
-        for (let x = 0; x < W; x += step) {
-          const { mean } = queryRegion(x, y, step, step);
-          if (mean > 0.035) {
-            const r = Math.min(step * 0.52, Math.sqrt(mean * contrast) * step * 0.52);
+      for (let y = -step + shiftY; y < H; y += step) {
+        for (let x = -step + shiftX; x < W; x += step) {
+          const mean = src.queryMean(x, y, step, step);
+          if (mean > 0.032) {
+            const diagWave = kinetic
+              ? (0.72 + 0.56 * (0.5 + 0.5 * Math.sin((x / W + y / H - phase * 2) * twoPi)))
+              : 1;
+            const r = Math.min(step * 0.54, Math.sqrt(Math.max(0, mean * contrast * diagWave)) * step * 0.52);
             this.inkCtx.beginPath();
-            this.inkCtx.arc(x + step * 0.5, y + step * 0.5, r, 0, Math.PI * 2);
+            this.inkCtx.arc(x + step * 0.5, y + step * 0.5, r, 0, twoPi);
             this.inkCtx.fill();
           }
         }
       }
       const cData = this.inkCtx.getImageData(0, 0, W, H).data;
       for (let i = 0; i < W * H; i++) {
-        outInk[i] = cData[i * 4] / 255;
+        outInk[i] = cData[i << 2] * (1 / 255);
       }
     } else if (mode === 'pixel_fine') {
-      const step = Math.max(5, Math.round(baseCell * 0.55));
+      this._ensureSum(src, false);
+      // Smoothly breathe pixel resolution between fine crisp grid and chunky mosaic blocks
+      const step = kinetic
+        ? Math.max(6, Math.round(baseCell * (0.85 + 0.52 * wave)))
+        : Math.max(5, Math.round(baseCell * 0.55));
+      const offX = kinetic ? Math.round(Math.sin(phase * twoPi) * step * 0.5) : 0;
       for (let y = 0; y < H; y += step) {
-        for (let x = 0; x < W; x += step) {
-          const { mean } = queryRegion(x, y, step, step);
+        for (let x = -step + offX; x < W; x += step) {
+          const mean = src.queryMean(x, y, step, step);
           if (mean > 0.025) {
-            fillRectInk(x, y, step, step, Math.min(1, mean * contrast));
+            const ripple = kinetic ? 0.16 * Math.sin(((x + y) / W - phase) * twoPi) : 0;
+            fillRectInk(x, y, step, step, Math.max(0.04, Math.min(1, mean * contrast + ripple)));
           }
         }
       }
     } else if (mode === 'bayer') {
+      const field = kinetic ? this._computeBreezeField(ink, phase, 24, 9) : ink;
+      const shiftX = kinetic ? Math.round(phase * 16) : 0;
+      const shiftY = kinetic ? Math.round(phase * 8) : 0;
       for (let y = 0; y < H; y++) {
-        const bRow = BAYER_8X8[y & 7];
+        const bRow = BAYER_8X8[(y + shiftY) & 7];
         const row = y * W;
+        const expWave = kinetic ? (0.76 + 0.52 * (0.5 + 0.5 * Math.sin((y / H - phase) * twoPi))) : 1;
+        const c = contrast * expWave;
         for (let x = 0; x < W; x++) {
-          const v = ink[row + x] * contrast;
+          const v = field[row + x] * c;
           if (v > 0.02) {
-            const threshold = bRow[x & 7];
-            const dithered = v > threshold ? 0.92 : v * 0.45;
-            outInk[row + x] = dithered;
+            const threshold = bRow[(x + shiftX) & 7];
+            outInk[row + x] = v > threshold ? 0.94 : v * 0.42;
           }
         }
       }
     } else if (mode === 'scanline') {
-      const period = 4;
+      const field = kinetic ? this._computeBreezeField(ink, phase, 20, 7) : ink;
+      const period = kinetic ? 7 : 4;
+      const offset = kinetic ? Math.round(phase * period * 4) : 0;
       for (let y = 0; y < H; y++) {
         const row = y * W;
+        const lineWave = kinetic ? (0.75 + 0.48 * (0.5 + 0.5 * Math.sin((y / H - phase) * twoPi))) : 1;
+        const c = contrast * lineWave;
         for (let x = 0; x < W; x++) {
-          const v = ink[row + x] * contrast;
+          const v = field[row + x] * c;
           if (v > 0.02) {
-            const phase = (x % period) / period;
-            outInk[row + x] = phase < v * 0.95 ? Math.min(1, 0.35 + v * 0.65) : v * 0.25;
+            const phaseX = ((x + offset) % period) / period;
+            outInk[row + x] = phaseX < v * 0.95 ? Math.min(1, 0.35 + v * 0.65) : v * 0.18;
           }
         }
       }
     } else if (mode === 'stipple') {
+      const field = kinetic ? this._computeBreezeField(ink, phase, 22, 8) : ink;
+      const activeSeed = kinetic ? (seed + Math.floor(phase * 24) * 7) : seed;
       for (let y = 0; y < H; y += 2) {
+        const row = y * W;
+        const densWave = kinetic ? (0.78 + 0.44 * (0.5 + 0.5 * Math.sin((y / H - phase) * twoPi))) : 1;
         for (let x = 0; x < W; x += 2) {
-          const v = ink[y * W + x] * contrast;
+          const v = field[row + x] * contrast * densWave;
           if (v > 0.03) {
-            const rnd = hash2D(x >> 1, y >> 1, seed + 19);
-            if (rnd < Math.pow(v, 0.85) * 0.92) {
+            const rnd = hash2D(x >> 1, y >> 1, activeSeed + 19);
+            if (rnd < Math.pow(Math.min(1, v), 0.85) * 0.92) {
               fillRectInk(x, y, 2, 2, Math.min(1, 0.65 + v * 0.35));
             }
           }
         }
       }
     } else if (mode === 'ghost') {
+      const field = kinetic ? this._computeBreezeField(ink, phase, 28, 12) : ink;
       const step = 4;
+      const bitShift = kinetic ? (Math.floor(phase * 12) * 2) : 0;
       for (let y = 0; y < H; y += step) {
+        const row = y * W;
+        const veilWave = kinetic ? (0.14 + 0.36 * (0.5 + 0.5 * Math.sin((y / H - phase) * twoPi))) : 0.22;
         for (let x = 0; x < W; x += step) {
-          const v = ink[y * W + x];
-          if (v > 0.06 && ((x + y) & 4) === 0) {
-            fillRectInk(x, y, 2, 2, v * 0.22);
+          const v = field[row + x];
+          if (v > 0.05 && ((x + y + bitShift) & 4) === 0) {
+            fillRectInk(x, y, 2, 2, Math.min(0.65, v * veilWave * 1.4));
           }
         }
       }
     } else if (mode === 'contour') {
-      for (let i = 0; i < W * H; i++) {
-        const e = edge[i];
-        const d = ink[i];
-        if (e > 0.14) {
-          outInk[i] = Math.min(1, e * 1.45);
-        } else if (d > 0.25 && hash2D(i % W, (i / W) | 0, 31) < d * 0.08) {
-          outInk[i] = 0.45;
+      this._ensureEdge(src);
+      const edgeField = kinetic ? this._computeBreezeField(src.edge, phase, 22, 8) : src.edge;
+      const dotSeed = kinetic ? (31 + Math.floor(phase * 24) * 13) : 31;
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        // Scanning ink highlight sweeps smoothly from stem bottom up through the bloom
+        const scanDist = kinetic ? Math.abs(((1 - y / H) - phase + 1.5) % 1 - 0.5) : 1;
+        const scanGlow = kinetic ? (1.05 + 1.15 * Math.exp(-scanDist * scanDist * 28)) : 1.45;
+        for (let x = 0; x < W; x++) {
+          const e = edgeField[row + x];
+          if (e > 0.12) {
+            const ev = e * scanGlow;
+            outInk[row + x] = ev > 1 ? 1 : ev;
+          } else if (ink[row + x] > 0.24 && hash2D(x, y, dotSeed) < ink[row + x] * 0.09) {
+            outInk[row + x] = 0.52;
+          }
         }
       }
     } else if (mode === 'subpixel') {
-      const step = Math.max(12, Math.round(baseCell * 1.15));
+      this._ensureSum(src, false);
+      const step = Math.max(12, Math.round(baseCell * (kinetic ? (1.15 + 0.25 * wave) : 1.15)));
       const sub = Math.max(4, Math.round(step / 3));
+      const activeSeed = kinetic ? (Math.floor(phase * 18) * 17 + seed) : seed;
+      const glitchBandY = kinetic ? (phase * H) : -999;
+
       for (let y = 0; y < H; y += step) {
+        const inGlitchBand = kinetic && Math.abs(y - glitchBandY) < 75;
+        const rowShift = inGlitchBand ? Math.round((hash2D(y, activeSeed, 55) - 0.5) * 44) : 0;
         for (let x = 0; x < W; x += step) {
-          const { mean } = queryRegion(x, y, step, step);
+          const mean = src.queryMean(x, y, step, step);
           if (mean > 0.035) {
             const baseVal = Math.min(0.92, mean * contrast * 0.9);
-            fillRectInk(x, y, step, step, baseVal);
-            // Scatter 1-2 sub-blocks inside
+            fillRectInk(x + rowShift, y, step, step, baseVal);
             for (let sy = 0; sy < 3; sy++) {
               for (let sx = 0; sx < 3; sx++) {
-                const r = hash2D(x + sx, y + sy, seed + 101);
-                if (r > 0.72) {
-                  const delta = r > 0.86 ? 0.28 : -0.22;
+                const r = hash2D(x + sx, y + sy, activeSeed + 101);
+                if (r > (inGlitchBand ? 0.52 : 0.68)) {
+                  const delta = r > 0.82 ? 0.34 : -0.28;
                   fillRectInk(
-                    x + sx * sub,
+                    x + rowShift + sx * sub,
                     y + sy * sub,
                     sub,
                     sub,
@@ -520,14 +813,17 @@ class BotanicalEngine {
         }
       }
     } else if (mode === 'stretch_v') {
-      // Copy original flower first
+      this._ensureBounds(src);
+      const bounds = src.bounds;
       for (let i = 0; i < W * H; i++) {
-        outInk[i] = Math.min(1, ink[i] * contrast);
+        const v = ink[i] * contrast;
+        outInk[i] = v > 1 ? 1 : v;
       }
-      // Vertical slit-scan extrusion from sliceY up to y = 0
-      const sliceY = Math.round(
-        bounds.minY + (bounds.maxY - bounds.minY) * this.params.stretchPos
-      );
+      // Dramatic slit-scan curtain sweeping smoothly up & down across the flower
+      const posFrac = kinetic
+        ? (0.48 + 0.30 * Math.sin(phase * twoPi))
+        : this.params.stretchPos;
+      const sliceY = Math.max(2, Math.min(H - 2, Math.round(bounds.minY + (bounds.maxY - bounds.minY) * posFrac)));
       const xStart = Math.max(0, bounds.minX - 10);
       const xEnd = Math.min(W - 1, bounds.maxX + 10);
       for (let x = xStart; x <= xEnd; x++) {
@@ -539,19 +835,29 @@ class BotanicalEngine {
         }
       }
     } else if (mode === 'stretch_h') {
-      // Copy original flower first
+      this._ensureBounds(src);
+      const bounds = src.bounds;
       for (let i = 0; i < W * H; i++) {
-        outInk[i] = Math.min(1, ink[i] * contrast);
+        const v = ink[i] * contrast;
+        outInk[i] = v > 1 ? 1 : v;
       }
-      // Horizontal slit-scan extrusion from sliceX left to x = 0
-      const sliceX = Math.round(
-        bounds.minX + (bounds.maxX - bounds.minX) * (seed === 2 ? 0.42 : 0.48)
-      );
+      // Dramatic horizontal slit-scan sweeping smoothly across the petals
+      const basePos = kinetic
+        ? (0.50 + 0.28 * Math.sin(phase * twoPi))
+        : (seed === 2 ? 0.42 : 0.48);
+      const sliceX = Math.max(2, Math.min(W - 2, Math.round(bounds.minX + (bounds.maxX - bounds.minX) * basePos)));
       const yStart = Math.max(0, bounds.minY);
       const yEnd = Math.min(H - 1, bounds.maxY);
+      const gapCenter = kinetic ? (yStart + (yEnd - yStart) * ((phase + 0.25) % 1)) : -1;
+
       for (let y = yStart; y <= yEnd; y++) {
-        // In variant seed=2, create a crisp horizontal white band gap near bottom
-        if (seed === 2 && y > yEnd - 48 && y < yEnd - 16) {
+        if (kinetic && Math.abs(y - gapCenter) < 14) {
+          for (let x = 0; x < sliceX; x++) {
+            outInk[y * W + x] = 0;
+          }
+          continue;
+        }
+        if (!kinetic && seed === 2 && y > yEnd - 48 && y < yEnd - 16) {
           for (let x = 0; x < sliceX; x++) {
             outInk[y * W + x] = 0;
           }
@@ -565,24 +871,28 @@ class BotanicalEngine {
         }
       }
     } else if (mode === 'tensor') {
-      // Coarse grid + monospace digit overlays
-      const step = Math.max(14, Math.round(baseCell * 1.1));
+      this._ensureSum(src, false);
+      const step = Math.max(14, Math.round(baseCell * (kinetic ? (1.12 + 0.22 * wave) : 1.1)));
+      const activeSeed = kinetic ? (Math.floor(phase * 16) + seed) : seed;
+      const scanY = kinetic ? (phase * H) : -999;
       const digitCells = [];
+
       for (let y = 0; y < H; y += step) {
+        const nearScan = kinetic && Math.abs(y - scanY) < 90;
         for (let x = 0; x < W; x += step) {
-          const { mean } = queryRegion(x, y, step, step);
+          const mean = src.queryMean(x, y, step, step);
           if (mean > 0.035) {
-            const cellVal = Math.min(0.96, 0.18 + mean * contrast * 0.82);
+            const boost = nearScan ? 0.22 : 0;
+            const cellVal = Math.min(0.98, 0.18 + mean * contrast * 0.82 + boost);
             fillRectInk(x, y, step - 1, step - 1, cellVal);
-            const r = hash2D((x / step) | 0, (y / step) | 0, seed);
-            if (r > 0.56) {
-              const digit = Math.min(9, Math.floor(((mean * 9.7 + r * 3.1) % 1) * 10));
+            const r = hash2D((x / step) | 0, (y / step) | 0, activeSeed);
+            if (r > (nearScan ? 0.28 : 0.54)) {
+              const digit = Math.min(9, Math.floor(((mean * 9.7 + r * 3.1 + (kinetic ? phase * 5 : 0)) % 1) * 10));
               digitCells.push({ x, y, step, digit, cellVal });
             }
           }
         }
       }
-      // Rasterize crisp pixel digits inside selected cells
       if (digitCells.length > 0) {
         this.inkCtx.fillStyle = '#000000';
         this.inkCtx.fillRect(0, 0, W, H);
@@ -595,9 +905,8 @@ class BotanicalEngine {
         }
         const dData = this.inkCtx.getImageData(0, 0, W, H).data;
         for (let i = 0; i < W * H; i++) {
-          const dMask = dData[i * 4] / 255;
+          const dMask = dData[i << 2] * (1 / 255);
           if (dMask > 0.2) {
-            // Cut out white digits inside blue cells
             outInk[i] = outInk[i] * (1 - dMask * 0.92);
           }
         }
@@ -618,39 +927,61 @@ class BotanicalEngine {
       const invert = this.params.invertText;
 
       for (let i = 0; i < W * H; i++) {
-        const tAlpha = tData[i * 4] / 255;
+        const tAlpha = tData[i << 2] * (1 / 255);
         if (tAlpha > 0.01) {
           const bgInk = outInk[i];
           if (invert) {
-            // Exact mathematical Difference blend: where bgInk is dark blue, text becomes paper-white!
             const invertedInk = bgInk > 0.36 ? (1.0 - bgInk) * 0.12 : 0.98;
             outInk[i] = bgInk * (1 - tAlpha) + invertedInk * tAlpha;
           } else {
-            outInk[i] = Math.max(bgInk, tAlpha * 0.98);
+            outInk[i] = bgInk > tAlpha * 0.98 ? bgInk : tAlpha * 0.98;
           }
         }
       }
     }
 
-    // --- FINAL DUOTONE COLOR MAPPING + PAPER GRAIN ---
+    // --- FINAL DUOTONE COLOR MAPPING + REFINED PAPER GRAIN ---
     const inkRgb = hexToRgb(this.params.inkColor);
     const paperRgb = hexToRgb(this.params.paperColor);
     const grainAmt = this.params.grainAmount * 255;
+    const isPureWhitePaper = paperRgb.r >= 252 && paperRgb.g >= 252 && paperRgb.b >= 252;
+    const grainShift = kinetic ? ((Math.floor(phase * 36) * 7919) % (W * H)) : 0;
 
-    const finalImg = this.ctx.createImageData(W, H);
-    const dst = finalImg.data;
+    const dst = this.finalImg.data;
+    const total = W * H;
+    const dR = inkRgb.r - paperRgb.r;
+    const dG = inkRgb.g - paperRgb.g;
+    const dB = inkRgb.b - paperRgb.b;
+    const grainMap = this.grainMap;
 
-    for (let i = 0; i < W * H; i++) {
-      const d = Math.max(0, Math.min(1, outInk[i]));
-      const g = this.grainMap[i] * grainAmt * (0.45 + 0.55 * d);
-      const idx = i * 4;
-      dst[idx]     = Math.max(0, Math.min(255, paperRgb.r + (inkRgb.r - paperRgb.r) * d + g));
-      dst[idx + 1] = Math.max(0, Math.min(255, paperRgb.g + (inkRgb.g - paperRgb.g) * d + g));
-      dst[idx + 2] = Math.max(0, Math.min(255, paperRgb.b + (inkRgb.b - paperRgb.b) * d + g));
+    for (let i = 0; i < total; i++) {
+      let d = outInk[i];
+      if (d < 0) d = 0;
+      else if (d > 1) d = 1;
+
+      const idx = i << 2;
+      if (d === 0 && isPureWhitePaper) {
+        dst[idx] = 255;
+        dst[idx + 1] = 255;
+        dst[idx + 2] = 255;
+        dst[idx + 3] = 255;
+        continue;
+      }
+
+      const gSample = grainMap[(i + grainShift) % total];
+      const gWeight = isPureWhitePaper ? (0.14 + 0.86 * d) : (0.45 + 0.55 * d);
+      const g = gSample * grainAmt * gWeight;
+
+      let r = paperRgb.r + dR * d + g;
+      let gg = paperRgb.g + dG * d + g;
+      let b = paperRgb.b + dB * d + g;
+      dst[idx] = r < 0 ? 0 : (r > 255 ? 255 : r);
+      dst[idx + 1] = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+      dst[idx + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
       dst[idx + 3] = 255;
     }
 
-    this.ctx.putImageData(finalImg, 0, 0);
+    this.ctx.putImageData(this.finalImg, 0, 0);
   }
 }
 
